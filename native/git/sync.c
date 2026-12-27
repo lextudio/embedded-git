@@ -5,7 +5,7 @@
 
 static char current_name[600];
 
-static void tell(const char *phase, size_t done, size_t total, size_t bytes)
+static void show_progress(const char *phase, size_t done, size_t total, size_t bytes)
 {
 	static double last;
 	static const char *last_phase;
@@ -20,21 +20,21 @@ static void tell(const char *phase, size_t done, size_t total, size_t bytes)
 static int on_transfer(const git_indexer_progress *progress, void *_)
 {
 	if (progress->received_objects < progress->total_objects || !progress->total_deltas)
-		tell("receive", progress->received_objects, progress->total_objects, progress->received_bytes);
+		show_progress("receive", progress->received_objects, progress->total_objects, progress->received_bytes);
 	else
-		tell("resolve", progress->indexed_deltas, progress->total_deltas, progress->received_bytes);
+		show_progress("resolve", progress->indexed_deltas, progress->total_deltas, progress->received_bytes);
 	return host_is_cancelled() ? GIT_EUSER : 0;
 }
 
 static void on_file(const char *path, size_t done, size_t total, void *_)
 {
 	if (total)
-		tell("files", done, total, 0);
+		show_progress("files", done, total, 0);
 }
 
 static int on_sent(unsigned done, unsigned total, size_t bytes, void *_)
 {
-	tell("send", done, total, bytes);
+	show_progress("send", done, total, bytes);
 	return host_is_cancelled() ? GIT_EUSER : 0;
 }
 
