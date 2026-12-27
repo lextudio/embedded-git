@@ -8,7 +8,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Authors>LeXtudio Inc.</Authors>
     <Description>A git that runs in the process of its caller and needs no installation, on libgit2: for iOS, Android and the browser, and for Windows, Linux and macOS.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
