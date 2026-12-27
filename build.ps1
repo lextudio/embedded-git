@@ -96,7 +96,7 @@ switch ($system) {
         $compiler = "$env:LLVM_MINGW/bin/clang" + ($IsWindows ? '.exe' : '')
         $options += '-target', (($architecture -ceq 'x64' ? 'x86_64' : 'aarch64') + '-w64-mingw32'), '-DWIN32', '-D_WIN32_WINNT=0x0A00', '-D__USE_MINGW_ANSI_STDIO=1', '-D_POSIX_THREAD_SAFE_FUNCTIONS'
         $library = 'embedded-git.dll'
-        $link = @('-shared', '-Wl,--gc-sections', '-Wl,-s', '-static', '-lws2_32', '-lsecur32', '-ladvapi32', '-lole32', '-lrpcrt4', '-lcrypt32')
+        $link = @('-shared', '-Wl,--gc-sections', '-Wl,-s', '-static', '-lws2_32', '-lsecur32', '-ladvapi32', '-lole32', '-lrpcrt4', '-lcrypt32', '-lwinpthread')
     }
 }
 $options += '-D_GNU_SOURCE', '-Wno-incompatible-pointer-types', '-DPCRE2_STATIC', '-DPCRE2_EXPORT=', '-DPCRE2_EXP_DECL=extern', '-DPCRE2_EXP_DEFN='
