@@ -754,6 +754,8 @@ static const struct {
 	{ "log", run_log, 1, "the commits; -n <number>, --oneline, --stat, a path" },
 	{ "show", run_show, 1, "one commit, or <commit>:<file>" },
 	{ "blame", run_blame, 1, "who wrote each line of a file" },
+	{ "stash", run_stash, 1, "put changes aside: push, list, show, pop, apply, drop, clear" },
+	{ "tag", run_tag, 1, "list, create and delete (-d) tags; -m \"message\"" },
 	{ "remote", run_remote, 1, "the remotes; -v, add, remove, set-url" },
 	{ "submodule", run_submodule, 1, "status, update" },
 	{ "config", run_config, 0, "read and write settings; --global, --list" },
@@ -775,7 +777,7 @@ static int run_help(arguments_t *arguments)
 		if (commands[i].help)
 			say(out, "   %-10s %s\n", commands[i].name, commands[i].help);
 	}
-	say(out, "\nIt has no rebase, stash, tag, hooks, Git LFS and SSH.\n");
+	say(out, "\nIt has no rebase, hooks, Git LFS and SSH.\n");
 	return 0;
 }
 

@@ -158,7 +158,7 @@ int run_clone(arguments_t *arguments)
 
 // ---- merge
 
-static int print_conflicts(git_index *index)
+void print_conflicts(git_index *index)
 {
 	git_index_conflict_iterator *conflicts;
 	const git_index_entry *base, *ours, *theirs;
@@ -167,8 +167,6 @@ static int print_conflicts(git_index *index)
 		const char *path = ours ? ours->path : theirs ? theirs->path : base->path;
 		say(out, "CONFLICT (%s): Merge conflict in %s\n", !ours || !theirs ? "modify/delete" : base ? "content" : "add/add", path);
 	}
-	say(out, "Automatic merge failed; fix conflicts and then commit the result.\n");
-	return 1;
 }
 
 static int merge(git_annotated_commit *theirs, const char *message, int only_forward)
@@ -227,8 +225,11 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 		asprintf(&full, "%s\n", message);
 		write_file(path, full);
 		check(git_repository_index(&index, repository));
-		if (git_index_has_conflicts(index))
-			return print_conflicts(index);
+		if (git_index_has_conflicts(index)) {
+			print_conflicts(index);
+			say(out, "Automatic merge failed; fix conflicts and then commit the result.\n");
+			return 1;
+		}
 		check(git_index_write_tree(&tree, index));
 		check(git_tree_lookup(&after, repository, &tree));
 		git_oid merged;
@@ -290,15 +291,30 @@ static const char *usual_remote(void)
 	return "origin";
 }
 
-static int is_header_shown;
+/** Tags that the remote has elsewhere. */
+typedef struct moved { struct moved *next; char *name; git_oid before; } moved_t;
+static moved_t *moved_tags;
+static int is_header_shown, may_move_tags;
 static const char *fetched_url;
 
 static int on_updated(const char *name, const git_oid *before, const git_oid *after, void *_)
 {
 	const char *shown = strncmp(name, "refs/remotes/", 13) ? strncmp(name, "refs/tags/", 10) ? name : name + 10 : name + 13;
+	int is_tag = !strncmp(name, "refs/tags/", 10);
 	if (!is_header_shown++)
 		NOTE("From %s\n", fetched_url);
-	if (git_oid_is_zero(before))
+	if (is_tag && !git_oid_is_zero(before) && !git_oid_is_zero(after)) {
+		if (may_move_tags) {
+			NOTE(" t %-18s %s -> %s\n", "[tag update]", shown, shown);
+			return 0;
+		}
+		moved_t *moved = malloc(sizeof *moved);
+		*moved = (moved_t){ moved_tags, strdup(name), *before };
+		moved_tags = moved;
+		say(err, " ! %-18s %s -> %s  (would clobber existing tag)\n", "[rejected]", shown, shown);
+	} else if (is_tag && git_oid_is_zero(before))
+		NOTE(" * %-18s %s -> %s\n", "[new tag]", shown, shown);
+	else if (git_oid_is_zero(before))
 		NOTE(" * %-18s %s\n", "[new]", shown);
 	else if (git_oid_is_zero(after))
 		NOTE(" - %-18s %s\n", "[deleted]", shown);
@@ -307,32 +323,63 @@ static int on_updated(const char *name, const git_oid *before, const git_oid *af
 	return 0;
 }
 
-static void fetch(git_remote *remote, int prune, git_strarray *references)
+typedef struct { int prune, force; git_remote_autotag_option_t tags; } fetch_t;
+
+/** Gives 1 if the remote has other commits for tags that are here. libgit2 moves the tags; they are put back. */
+static int fetch(git_remote *remote, fetch_t how, git_strarray *references)
 {
+	git_strarray all = { 0 };
+	int count = references ? (int)references->count : 0;
+	if (how.tags == GIT_REMOTE_DOWNLOAD_TAGS_ALL) { // Besides what is usual.
+		git_strarray usual = { 0 };
+		if (!references)
+			check(git_remote_get_fetch_refspecs(&usual, remote));
+		git_strarray *first = references ? references : &usual;
+		all.strings = calloc(first->count + 1, sizeof(char *));
+		for (size_t i = 0; i < first->count; i++)
+			all.strings[all.count++] = first->strings[i];
+		all.strings[all.count++] = "refs/tags/*:refs/tags/*";
+		references = &all;
+		how.tags = GIT_REMOTE_DOWNLOAD_TAGS_NONE;
+	}
+	may_move_tags = how.force;
+	for (int i = 0; i < count; i++)
+		may_move_tags |= references->strings[i][0] == '+';
+	moved_tags = NULL;
 	git_fetch_options options;
 	init_fetch(&options);
 	options.callbacks.update_tips = on_updated;
-	options.prune = prune ? GIT_FETCH_PRUNE : GIT_FETCH_PRUNE_UNSPECIFIED;
+	options.download_tags = how.tags;
+	options.prune = how.prune ? GIT_FETCH_PRUNE : GIT_FETCH_PRUNE_UNSPECIFIED;
 	is_header_shown = 0;
 	fetched_url = git_remote_url(remote);
 	snprintf(current_name, sizeof current_name, "%s", git_remote_name(remote));
 	check(git_remote_fetch(remote, references, &options, NULL));
+	for (moved_t *moved = moved_tags; moved; moved = moved->next) {
+		git_reference *tag;
+		check(git_reference_create(&tag, repository, moved->name, &moved->before, 1, NULL));
+	}
+	return moved_tags != NULL;
 }
 
 int run_fetch(arguments_t *arguments)
 {
-	int prune = take_flag(arguments, "-p") | take_flag(arguments, "--prune"), all = take_flag(arguments, "--all");
+	int all = take_flag(arguments, "--all"), code = 0;
+	fetch_t how = { take_flag(arguments, "-p") | take_flag(arguments, "--prune"), take_flag(arguments, "-f") | take_flag(arguments, "--force") };
+	if (take_flag(arguments, "-t") | take_flag(arguments, "--tags"))
+		how.tags = GIT_REMOTE_DOWNLOAD_TAGS_ALL;
+	else if (take_flag(arguments, "-n") | take_flag(arguments, "--no-tags"))
+		how.tags = GIT_REMOTE_DOWNLOAD_TAGS_NONE;
 	end_options(arguments);
 	if (all) {
 		git_strarray names;
 		check(git_remote_list(&names, repository));
 		for (size_t i = 0; i < names.count; i++)
-			fetch(find_remote(names.strings[i]), prune, NULL);
-		return 0;
+			code |= fetch(find_remote(names.strings[i]), how, NULL);
+		return code;
 	}
 	git_strarray references = { arguments->values + 1, arguments->count > 1 ? arguments->count - 1 : 0 };
-	fetch(find_remote(arguments->count ? arguments->values[0] : usual_remote()), prune, references.count ? &references : NULL);
-	return 0;
+	return fetch(find_remote(arguments->count ? arguments->values[0] : usual_remote()), how, references.count ? &references : NULL);
 }
 
 int run_pull(arguments_t *arguments)
@@ -349,7 +396,7 @@ int run_pull(arguments_t *arguments)
 		fail(1, "You are not currently on a branch.\nPlease specify which branch you want to merge with: git pull <remote> <branch>");
 	const char *remote_name = arguments->count ? arguments->values[0] : usual_remote();
 	git_remote *remote = find_remote(remote_name);
-	fetch(remote, 0, NULL);
+	fetch(remote, (fetch_t){ 0 }, NULL);
 	if (arguments->count > 1) {
 		snprintf(full, sizeof full, "refs/remotes/%s/%s", remote_name, arguments->values[1]);
 		if (git_reference_lookup(&upstream, repository, full) < 0)
@@ -373,7 +420,7 @@ static int on_pushed(const char *name, const char *reason, void *_)
 {
 	if (reason) {
 		rejected = 1;
-		say(err, " ! [remote rejected] %s (%s)\n", name + (strncmp(name, "refs/heads/", 11) ? 0 : 11), reason);
+		say(err, " ! [remote rejected] %s (%s)\n", name + (!strncmp(name, "refs/heads/", 11) ? 11 : !strncmp(name, "refs/tags/", 10) ? 10 : 0), reason);
 	}
 	return 0;
 }
@@ -386,31 +433,126 @@ static int on_message(const char *text, int length, void *_)
 	return 0;
 }
 
+/** What the remote has under this name, or NULL. The list lasts until something is pushed. */
+static const git_oid *find_at_remote(git_remote *remote, const char *name)
+{
+	const git_remote_head **heads;
+	size_t count;
+	check(git_remote_ls(&heads, &count, remote));
+	for (size_t i = 0; i < count; i++) {
+		if (!strcmp(heads[i]->name, name))
+			return &heads[i]->oid;
+	}
+	return NULL;
+}
+
+static int delete_at_remote(git_remote *remote, const char *name, const git_push_options *options)
+{
+	char *branch, *tag, *reference;
+	asprintf(&branch, "refs/heads/%s", name);
+	asprintf(&tag, "refs/tags/%s", name);
+	check(git_remote_connect(remote, GIT_DIRECTION_PUSH, &options->callbacks, NULL, NULL));
+	int is_branch = find_at_remote(remote, branch) != NULL, is_tag = find_at_remote(remote, tag) != NULL;
+	if (is_branch && is_tag)
+		fail(1, "error: dst refspec %s matches more than one\nerror: failed to push some refs to '%s'", name, git_remote_url(remote));
+	const char *full = is_branch ? branch : is_tag ? tag : !strncmp(name, "refs/", 5) && find_at_remote(remote, name) ? name : NULL;
+	if (!full)
+		fail(1, "error: unable to delete '%s': remote ref does not exist\nerror: failed to push some refs to '%s'", name, git_remote_url(remote));
+	asprintf(&reference, ":%s", full);
+	check(git_remote_push(remote, &(git_strarray){ &reference, 1 }, options));
+	if (!rejected)
+		NOTE("To %s\n - [deleted]         %s\n", git_remote_url(remote), name);
+	return rejected;
+}
+
+/** The names are those of tags that are here. A tag that the remote has elsewhere stays there without force. */
+static int push_tags(git_remote *remote, git_strarray names, int force, const git_push_options *options)
+{
+	git_strarray references = { calloc(names.count + 1, sizeof(char *)), 0 };
+	char *text = strdup("");
+	int refused = 0;
+	check(git_remote_connect(remote, GIT_DIRECTION_PUSH, &options->callbacks, NULL, NULL));
+	for (size_t i = 0; i < names.count; i++) {
+		char *name = names.strings[i], *full, *line;
+		git_oid id;
+		asprintf(&full, "refs/tags/%s", name);
+		check(git_reference_name_to_id(&id, repository, full));
+		const git_oid *before = find_at_remote(remote, full);
+		if (before && git_oid_equal(before, &id))
+			continue;
+		if (before && !force) {
+			asprintf(&line, "%s ! [rejected]        %s -> %s (already exists)\n", text, name, name);
+			refused = 1;
+		} else {
+			if (before)
+				asprintf(&line, "%s + %s...%s %s -> %s (forced update)\n", text, short_id(before), short_id(&id), name, name);
+			else
+				asprintf(&line, "%s * [new tag]         %s -> %s\n", text, name, name);
+			asprintf(&references.strings[references.count++], "%s%s:%s", force ? "+" : "", full, full);
+		}
+		text = line;
+	}
+	if (references.count)
+		check(git_remote_push(remote, &references, options));
+	else
+		check(git_remote_disconnect(remote));
+	if (rejected)
+		return 1;
+	if (refused)
+		fail(1, "To %s\n%serror: failed to push some refs to '%s'\nhint: Updates were rejected because the tag already exists in the remote.", git_remote_url(remote), text, git_remote_url(remote));
+	if (*text)
+		NOTE("To %s\n%s", git_remote_url(remote), text);
+	else
+		NOTE("Everything up-to-date\n");
+	return 0;
+}
+
+static int push_branch(git_remote *remote, char *given, int force, int track, git_push_options *options);
+
 int run_push(arguments_t *arguments)
 {
 	int force = take_flag(arguments, "-f") | take_flag(arguments, "--force"), track = take_flag(arguments, "-u") | take_flag(arguments, "--set-upstream");
-	int is_delete = take_flag(arguments, "-d") | take_flag(arguments, "--delete");
+	int is_delete = take_flag(arguments, "-d") | take_flag(arguments, "--delete"), has_tags = take_flag(arguments, "--tags");
 	end_options(arguments);
 	if (arguments->count > 2 || (is_delete && arguments->count != 2))
-		fail(129, "usage: git push [-u] [--force] [--delete] [<remote> [<branch>]]");
+		fail(129, "usage: git push [-u] [--force] [--delete] [--tags] [<remote> [<branch or tag>]]");
 	git_remote *remote = find_remote(arguments->count ? arguments->values[0] : usual_remote());
-	const char *remote_name = git_remote_name(remote);
 	git_push_options options = GIT_PUSH_OPTIONS_INIT;
 	options.callbacks.push_transfer_progress = on_sent;
 	options.callbacks.push_update_reference = on_pushed;
 	options.callbacks.sideband_progress = on_message;
-	snprintf(current_name, sizeof current_name, "%s", remote_name);
+	snprintf(current_name, sizeof current_name, "%s", git_remote_name(remote));
 	rejected = 0;
-	char *reference;
-	if (is_delete) {
-		asprintf(&reference, ":refs/heads/%s", arguments->values[1]);
-		check(git_remote_push(remote, &(git_strarray){ &reference, 1 }, &options));
-		if (!rejected)
-			NOTE("To %s\n - [deleted]         %s\n", git_remote_url(remote), arguments->values[1]);
-		return rejected;
+	char *given = arguments->count > 1 ? arguments->values[1] : NULL;
+	if (is_delete || (given && *given == ':' && given[1]))
+		return delete_at_remote(remote, given + (*given == ':'), &options);
+	int code = 0;
+	if (given || !has_tags) {
+		git_reference *found;
+		char *name = given ? given + (*given == '+') : "", *full;
+		int is_full = !strncmp(name, "refs/tags/", 10);
+		name += is_full ? 10 : 0;
+		asprintf(&full, "refs/tags/%s", name);
+		int is_tag = *name && !strchr(name, ':') && !git_reference_lookup(&found, repository, full);
+		if (is_tag && !is_full && !git_branch_lookup(&found, repository, name, GIT_BRANCH_LOCAL))
+			fail(1, "error: src refspec %s matches more than one\nerror: failed to push some refs to '%s'", name, git_remote_url(remote));
+		if (is_full && !is_tag)
+			fail(1, "error: src refspec %s does not match any\nerror: failed to push some refs to '%s'", given, git_remote_url(remote));
+		code = is_tag ? push_tags(remote, (git_strarray){ &name, 1 }, force || *given == '+', &options) : push_branch(remote, given, force, track, &options);
 	}
+	if (!code && has_tags) {
+		git_strarray names;
+		check(git_tag_list(&names, repository));
+		code = push_tags(remote, names, force, &options);
+	}
+	return code;
+}
+
+static int push_branch(git_remote *remote, char *given, int force, int track, git_push_options *options)
+{
+	const char *remote_name = git_remote_name(remote);
 	git_reference *branch, *before;
-	char *given = arguments->count > 1 ? arguments->values[1] : NULL, *target = NULL;
+	char *target = NULL, *reference;
 	if (given && *given == '+') {
 		force = 1;
 		given++;
@@ -443,7 +585,7 @@ int run_push(arguments_t *arguments)
 	if (is_known)
 		old = *git_reference_target(before);
 	asprintf(&reference, "%s%s:refs/heads/%s", force ? "+" : "", git_reference_name(branch), target);
-	int result = git_remote_push(remote, &(git_strarray){ &reference, 1 }, &options);
+	int result = git_remote_push(remote, &(git_strarray){ &reference, 1 }, options);
 	if (result == GIT_ENONFASTFORWARD)
 		fail(1, "To %s\n ! [rejected]        %s -> %s (fetch first)\nerror: the remote has commits that you do not have.\nhint: git pull gets them. Then push again.", git_remote_url(remote), name, target);
 	check(result);

@@ -3,9 +3,9 @@
 A `git` that runs in the process of its caller and needs no installation. [OpenDevelop](https://github.com/lextudio/OpenDevelop) uses it where no
 program can be started, or where none is installed: in the browser, on iOS and Android, and on Windows, Linux and macOS.
 
-It is [libgit2](https://github.com/libgit2/libgit2) 1.9.8, unchanged, and a program of about 2,600 lines of C whose commands have the options and the output
+It is [libgit2](https://github.com/libgit2/libgit2) 1.9.8, unchanged, and a program of about 3,200 lines of C whose commands have the options and the output
 of the real git: clone, status, diff, add, commit, pull, push, fetch, merge, branch, switch, checkout, restore, reset, rm, log, show, blame, remote,
-submodule, config, init, ls-files, ls-tree, cat-file and rev-parse. It has no rebase, stash, tag, hooks, credential helpers, Git LFS and SSH.
+submodule, stash, tag, config, init, ls-files, ls-tree, cat-file and rev-parse. It has no rebase, hooks, signatures, credential helpers, Git LFS and SSH.
 Every address is taken as one of HTTPS that ends with `.git`, also one for SSH; only this machine may use plain HTTP.
 
 ## The package

@@ -202,7 +202,8 @@ int run_status(arguments_t *arguments)
 		if (!(git_status_byindex(list, i)->status & GIT_STATUS_CONFLICTED))
 			continue;
 		if (is_first)
-			say(out, "Unmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n");
+			say(out, "Unmerged paths:\n%s  (use \"git add <file>...\" to mark resolution)\n",
+				git_repository_state(repository) == GIT_REPOSITORY_STATE_MERGE ? "" : "  (use \"git restore --staged <file>...\" to unstage)\n");
 		is_first = 0;
 		const char *kind = changes[i].index == 'A' ? "both added:      " : changes[i].index == 'D' ? "deleted by us:   " : changes[i].files == 'D' ? "deleted by them: " : "both modified:   ";
 		say(out, "\t%s%s%s%s\n", color(RED), kind, changes[i].path, plain());
@@ -224,8 +225,8 @@ int run_status(arguments_t *arguments)
 		}
 		put_char(out, '\n');
 	}
-	if (!staged && !conflicts)
-		say(out, "%s\n", unstaged ? "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
+	if (!staged)
+		say(out, "%s\n", unstaged || conflicts ? "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
 			: unknown ? "nothing added to commit but untracked files present (use \"git add\" to track)" : is_unborn ? "nothing to commit (create/copy files and use \"git add\" to track)" : "nothing to commit, working tree clean");
 	return 0;
 }
@@ -544,14 +545,30 @@ static void print_tree(git_tree *tree, const char *folder, int is_recursive)
 	}
 }
 
+static void print_tag(git_tag *tag)
+{
+	const git_signature *tagger = git_tag_tagger(tag);
+	const char *message = git_tag_message(tag);
+	say(out, "%stag %s%s\n", color(YELLOW), git_tag_name(tag), plain());
+	if (tagger) {
+		say(out, "Tagger: %s <%s>\nDate:   ", tagger->name, tagger->email);
+		print_date(tagger->when);
+		put_char(out, '\n');
+	}
+	say(out, "\n%s\n", message ? message : "");
+}
+
 int run_show(arguments_t *arguments)
 {
 	int has_stat = take_flag(arguments, "--stat"), is_short = take_flag(arguments, "--oneline");
 	int has_names = take_flag(arguments, "--name-only") ? 1 : take_flag(arguments, "--name-status") ? 2 : 0;
 	end_options(arguments);
 	git_object *object = find_object(arguments->count ? arguments->values[0] : "HEAD", GIT_OBJECT_ANY);
-	if (git_object_type(object) == GIT_OBJECT_TAG)
-		check(git_object_peel(&object, object, GIT_OBJECT_ANY));
+	while (git_object_type(object) == GIT_OBJECT_TAG) {
+		if (!is_short)
+			print_tag((git_tag *)object);
+		check(git_tag_target(&object, (git_tag *)object));
+	}
 	if (git_object_type(object) == GIT_OBJECT_BLOB)
 		print_blob((git_blob *)object);
 	else if (git_object_type(object) == GIT_OBJECT_TREE)

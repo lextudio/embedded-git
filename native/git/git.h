@@ -110,6 +110,7 @@ const char *short_id(const git_oid *id);
 /** Prints a patch or, with stat, how much changed in each file. */
 void print_diff(git_diff *diff, int has_stat, int has_names);
 void print_summary(git_diff *diff);
+void print_conflicts(git_index *index);
 
 /** For a fetch, a checkout and a push, which tell the host how far they are. */
 void init_fetch(git_fetch_options *options);
@@ -117,4 +118,5 @@ void init_checkout(git_checkout_options *options, unsigned strategy);
 
 int run_clone(arguments_t *), run_fetch(arguments_t *), run_pull(arguments_t *), run_push(arguments_t *), run_merge(arguments_t *), run_remote(arguments_t *), run_submodule(arguments_t *);
 int run_blame(arguments_t *), run_log(arguments_t *), run_show(arguments_t *), run_diff(arguments_t *), run_status(arguments_t *);
+int run_stash(arguments_t *), run_tag(arguments_t *);
 int run_ls_tree(arguments_t *), run_cat_file(arguments_t *), run_ls_files(arguments_t *), run_rev_parse(arguments_t *);
