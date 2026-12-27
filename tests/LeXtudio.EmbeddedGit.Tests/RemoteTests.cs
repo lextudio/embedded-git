@@ -106,7 +106,7 @@ public sealed class RemoteTests : IDisposable
 	public void EndsWhenCancelled()
 	{
 		using var source = new CancellationTokenSource();
-		Assert.ThrowsAny<OperationCanceledException>(() => workspace.Run("", ["clone", Repository, "mine"], new() { Progress = _ => source.Cancel() }, source.Token));
+		Assert.ThrowsAny<OperationCanceledException>(() => workspace.Run("", ["clone", Repository, "mine"], new() { Progress = _ => source.Cancel() }, cancellationToken: source.Token));
 		workspace.Do("", "clone", Repository, "again");
 	}
 

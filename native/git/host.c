@@ -14,7 +14,7 @@
 
 /*
  * Module.host = {
- *   write(isError, bytes), isTerminal(), progress(name, phase, done, total, bytes), open(method, address, body), read(into), reason()
+ *   write(isError, bytes), isTerminal(), progress(name, phase, done, total, bytes), open(method, address, body), read(into), reason(), input(into)
  * }, as in embedded_git.h. The page has set the folder of the process. Its home is /home.
  */
 EM_JS(void, host_write, (int is_error, const char *text, size_t length), { Module.host.write(is_error, HEAPU8.slice(text, text + length)); });
@@ -27,6 +27,7 @@ EM_JS(int, host_open, (const char *method, const char *address, const void *body
 });
 EM_JS(int, host_read, (void *into, size_t length), { return Module.host.read(HEAPU8.subarray(into, into + length)); });
 EM_JS(void, host_reason, (char *into, size_t length), { stringToUTF8(Module.host.reason(), into, length); });
+EM_JS(int, host_input, (void *into, size_t length), { return Module.host.input ? Module.host.input(HEAPU8.subarray(into, into + length)) : 0; });
 int host_is_cancelled(void) { return 0; } // The page ends the worker.
 
 int main(int argc, char **argv)
@@ -43,6 +44,7 @@ void host_progress(const char *name, const char *phase, double done, double tota
 int host_open(const char *method, const char *address, const void *body, size_t length) { return host->open(host->state, method, address, body, length); }
 int host_read(void *into, size_t length) { return host->read(host->state, into, length); }
 void host_reason(char *into, size_t length) { host->reason(host->state, into, length); }
+int host_input(void *into, size_t length) { return host->input ? host->input(host->state, into, length) : 0; }
 int host_is_cancelled(void) { return host->is_cancelled && host->is_cancelled(host->state); }
 
 int embedded_git_run(const char *folder, const char *home, int is_terminal, int count, const char *const *arguments, const embedded_git_host *caller)
@@ -59,6 +61,23 @@ int embedded_git_run(const char *folder, const char *home, int is_terminal, int 
 	return code;
 }
 #endif
+
+char *read_input(size_t *length)
+{
+	size_t space = 65536;
+	char *text = command_malloc(space);
+	int count;
+	*length = 0;
+	while ((count = host_input(text + *length, space - *length - 1)) > 0) {
+		*length += count;
+		if (space - *length < 4096)
+			text = command_realloc(text, space *= 2);
+	}
+	if (count < 0)
+		fail(128, "fatal: the standard input cannot be read");
+	text[*length] = 0;
+	return text;
+}
 
 // ---- Output
 
@@ -103,7 +122,8 @@ void say_values(output_t *output, const char *format, va_list values)
 	if (length >= (int)sizeof text && (longer = malloc(length + 1)))
 		vsnprintf(longer, length + 1, format, again);
 	va_end(again);
-	put_text(output, longer ? longer : text);
+	if (length > 0) // The text may have zeros in it.
+		put(output, longer ? longer : text, longer || length < (int)sizeof text ? length : sizeof text - 1);
 	free(longer);
 }
 

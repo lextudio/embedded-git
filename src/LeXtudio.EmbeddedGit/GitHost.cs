@@ -19,6 +19,8 @@ public class GitHost
 	public bool IsTerminal { get; init; }
 	public HttpClient Client { get; init; } = sharedClient;
 
+	/// <summary>The standard input, for the commands that want it, such as <c>commit -F -</c>. They read it to its end.</summary>
+	public Stream? Input { get; init; }
 	/// <summary>Gets the output in parts, and whether it is that for errors.</summary>
 	public Action<string, bool>? Write { get; init; }
 	public Action<GitProgress>? Progress { get; init; }

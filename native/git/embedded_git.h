@@ -8,7 +8,7 @@
 #define EMBEDDED_GIT_API __attribute__((visibility("default")))
 #endif
 
-/** What a command asks of its caller, always on the thread of embedded_git_run. All functions but is_cancelled must be there. */
+/** What a command asks of its caller, always on the thread of embedded_git_run. All functions but is_cancelled and input must be there. */
 typedef struct {
 	void *state;
 	/** Output, in UTF-8. */
@@ -26,6 +26,8 @@ typedef struct {
 	void (*reason)(void *state, char *into, size_t length);
 	/** May be NULL. Transfers end when it gives something else than 0. */
 	int (*is_cancelled)(void *state);
+	/** Reads the standard input, for the few commands that want it. Gives the number of bytes, 0 at the end, or -1. NULL if there is none. */
+	int (*input)(void *state, void *into, size_t length);
 } embedded_git_host;
 
 /**

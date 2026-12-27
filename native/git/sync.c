@@ -158,18 +158,78 @@ int run_clone(arguments_t *arguments)
 
 // ---- merge
 
-void print_conflicts(git_index *index)
+void print_conflicts(git_index *index, const char *our_name, const char *their_name)
 {
 	git_index_conflict_iterator *conflicts;
 	const git_index_entry *base, *ours, *theirs;
 	check(git_index_conflict_iterator_new(&conflicts, index));
 	while (!git_index_conflict_next(&base, &ours, &theirs, conflicts)) {
 		const char *path = ours ? ours->path : theirs ? theirs->path : base->path;
-		say(out, "CONFLICT (%s): Merge conflict in %s\n", !ours || !theirs ? "modify/delete" : base ? "content" : "add/add", path);
+		if (base && !ours != !theirs)
+			say(out, "CONFLICT (modify/delete): %s deleted in %s and modified in %s.  Version %s of %s left in tree.\n", path,
+				ours ? their_name : our_name, ours ? our_name : their_name, ours ? our_name : their_name, path);
+		else
+			say(out, "CONFLICT (%s): Merge conflict in %s\n", base && ours ? "content" : "add/add", path);
 	}
 }
 
-static int merge(git_annotated_commit *theirs, const char *message, int only_forward)
+typedef enum { MERGE_USUAL, MERGE_ONLY_FORWARD, MERGE_NO_FORWARD, MERGE_SQUASH } merge_t;
+
+/** For the next commit's message: what is put together in it. */
+static void write_squash_message(const git_oid *from, const git_oid *without)
+{
+	git_revwalk *walk;
+	char *text = strdup("Squashed commit of the following:\n"), *file;
+	check(git_revwalk_new(&walk, repository));
+	check(git_revwalk_push(walk, from));
+	check(git_revwalk_hide(walk, without));
+	for (git_oid id; !git_revwalk_next(&id, walk);) {
+		git_commit *commit;
+		char *longer;
+		check(git_commit_lookup(&commit, repository, &id));
+		const git_signature *author = git_commit_author(commit);
+		asprintf(&longer, "%s\ncommit %s\nAuthor: %s <%s>\nDate:   %s\n\n", text, git_oid_tostr_s(&id), author->name, author->email, to_date(author->when));
+		text = longer;
+		for (const char *line = git_commit_message(commit); *line;) {
+			size_t length = strcspn(line, "\n");
+			asprintf(&longer, length ? "%s    %.*s\n" : "%s\n", text, (int)length, line);
+			text = longer;
+			line += length + (line[length] == '\n');
+		}
+	}
+	asprintf(&file, "%sSQUASH_MSG", git_repository_path(repository));
+	write_file(file, text);
+}
+
+/** Takes back what a merge has done, but not the user's other changes. */
+static int abort_merge(void)
+{
+	git_index *index;
+	git_tree *tree;
+	git_diff *diff;
+	git_commit *head = find_head();
+	check(git_repository_index(&index, repository));
+	check(git_commit_tree(&tree, head));
+	check(git_diff_tree_to_index(&diff, repository, tree, index, NULL));
+	size_t count = git_diff_num_deltas(diff);
+	git_strarray paths = { calloc(count + 1, sizeof(char *)), count };
+	for (size_t i = 0; i < count; i++) {
+		const git_diff_delta *delta = git_diff_get_delta(diff, i);
+		paths.strings[i] = strdup(delta->old_file.path ? delta->old_file.path : delta->new_file.path);
+	}
+	if (count) { // No paths would be all of them.
+		git_checkout_options options;
+		init_checkout(&options, GIT_CHECKOUT_FORCE | GIT_CHECKOUT_DISABLE_PATHSPEC_MATCH);
+		options.paths = paths;
+		check(git_checkout_tree(repository, (git_object *)head, &options));
+		is_literal = 1;
+		reset_paths(head, paths);
+	}
+	end_operation();
+	return 0;
+}
+
+static int merge(git_annotated_commit *theirs, const char *their_name, const char *message, merge_t how)
 {
 	git_merge_analysis_t analysis;
 	git_merge_preference_t preference;
@@ -190,7 +250,7 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 	git_commit *ours = find_head();
 	if (ours)
 		check(git_commit_tree(&before, ours));
-	if (analysis & (GIT_MERGE_ANALYSIS_FASTFORWARD | GIT_MERGE_ANALYSIS_UNBORN)) {
+	if (analysis & GIT_MERGE_ANALYSIS_UNBORN || (analysis & GIT_MERGE_ANALYSIS_FASTFORWARD && how < MERGE_NO_FORWARD)) {
 		check_out_commit(commit);
 		if (ours) {
 			check(git_repository_head(&head, repository));
@@ -205,7 +265,7 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 			check(git_reference_create(&head, repository, git_reference_symbolic_target(head), id, 0, "merge: Fast-forward"));
 		}
 	} else {
-		if (only_forward)
+		if (how == MERGE_ONLY_FORWARD)
 			fail(128, "fatal: Not possible to fast-forward, aborting.");
 		git_signature *signature = find_signature(); // Before anything changes.
 		git_merge_options options = GIT_MERGE_OPTIONS_INIT;
@@ -217,6 +277,22 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 			fail(1, "error: Your local changes to files would be overwritten by merge.\nPlease commit your changes before you merge.\nAborting");
 		}
 		check(result);
+		if (how == MERGE_SQUASH) {
+			git_index *index;
+			check(git_repository_index(&index, repository));
+			check(git_repository_state_cleanup(repository));
+			write_squash_message(id, git_commit_id(ours));
+			if (!is_quiet)
+				say(out, "Squash commit -- not updating HEAD\n");
+			if (!git_index_has_conflicts(index)) {
+				if (!is_quiet)
+					say(err, "Automatic merge went well; stopped before committing as requested\n");
+				return 0;
+			}
+			print_conflicts(index, "HEAD", their_name);
+			say(out, "Automatic merge failed; fix conflicts and then commit the result.\n");
+			return 1;
+		}
 		char *path;
 		asprintf(&path, "%sMERGE_MSG", git_repository_path(repository));
 		git_index *index;
@@ -226,7 +302,7 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 		write_file(path, full);
 		check(git_repository_index(&index, repository));
 		if (git_index_has_conflicts(index)) {
-			print_conflicts(index);
+			print_conflicts(index, "HEAD", their_name);
 			say(out, "Automatic merge failed; fix conflicts and then commit the result.\n");
 			return 1;
 		}
@@ -241,34 +317,43 @@ static int merge(git_annotated_commit *theirs, const char *message, int only_for
 	if (is_quiet)
 		return 0;
 	check(git_diff_tree_to_tree(&diff, repository, before, after, NULL));
-	print_diff(diff, 1, 0);
+	print_diff_as(diff, &(diff_format_t){ .has_stat = 1, .has_summary = 1, .has_renames = 1 });
 	return 0;
 }
 
 int run_merge(arguments_t *arguments)
 {
-	int abort = take_flag(arguments, "--abort"), only_forward = take_flag(arguments, "--ff-only");
+	int abort = take_flag(arguments, "--abort");
+	merge_t how = take_flag(arguments, "--ff-only") ? MERGE_ONLY_FORWARD : take_flag(arguments, "--no-ff") ? MERGE_NO_FORWARD : take_flag(arguments, "--squash") ? MERGE_SQUASH : MERGE_USUAL;
+	take_flag(arguments, "--no-edit");
+	take_flag(arguments, "--ff");
 	char *message = take_value(arguments, "-m");
 	end_options(arguments);
 	if (abort) {
 		if (git_repository_state(repository) != GIT_REPOSITORY_STATE_MERGE)
 			fail(128, "fatal: There is no merge to abort (MERGE_HEAD missing).");
-		git_checkout_options options;
-		init_checkout(&options, GIT_CHECKOUT_FORCE);
-		check(git_reset(repository, find_object("HEAD", GIT_OBJECT_COMMIT), GIT_RESET_HARD, &options));
-		return check(git_repository_state_cleanup(repository));
+		return abort_merge();
 	}
 	if (arguments->count != 1)
-		fail(129, "usage: git merge [--ff-only] [-m <message>] <branch>");
+		fail(129, "usage: git merge [--ff-only | --no-ff | --squash] [-m <message>] <branch>");
 	git_annotated_commit *theirs;
-	git_reference *branch; // Its name appears in the marks of a conflict.
+	git_reference *branch = NULL; // Its name appears in the marks of a conflict.
 	if (git_reference_dwim(&branch, repository, arguments->values[0]) < 0 || git_annotated_commit_from_ref(&theirs, repository, branch) < 0)
 		theirs = NULL;
 	if (!theirs && git_annotated_commit_from_revspec(&theirs, repository, arguments->values[0]) < 0)
 		fail(1, "merge: %s - not something we can merge", arguments->values[0]);
-	if (!message)
-		asprintf(&message, "Merge branch '%s'", arguments->values[0]);
-	return merge(theirs, message, only_forward);
+	if (!message) {
+		git_reference *head;
+		const char *kind = !branch || git_reference_is_branch(branch) ? "branch" : git_reference_is_remote(branch) ? "remote-tracking branch" : git_reference_is_tag(branch) ? "tag" : "commit";
+		const char *into = "";
+		if (!git_repository_head(&head, repository))
+			into = git_repository_head_detached(repository) == 1 ? "HEAD" : git_reference_shorthand(head);
+		if (!branch)
+			kind = "commit";
+		int is_main = !*into || !strcmp(into, "main") || !strcmp(into, "master");
+		asprintf(&message, "Merge %s '%s'%s%s", kind, arguments->values[0], is_main ? "" : " into ", is_main ? "" : into);
+	}
+	return merge(theirs, arguments->values[0], message, how);
 }
 
 // ---- fetch and pull
@@ -386,6 +471,8 @@ int run_pull(arguments_t *arguments)
 {
 	int only_forward = take_flag(arguments, "--ff-only");
 	take_flag(arguments, "--no-rebase");
+	take_flag(arguments, "--no-edit");
+	take_flag(arguments, "--ff");
 	if (take_flag(arguments, "--rebase"))
 		fail(1, "error: there is no rebase here: git pull merges");
 	end_options(arguments);
@@ -409,7 +496,7 @@ int run_pull(arguments_t *arguments)
 	}
 	check(git_annotated_commit_from_ref(&theirs, repository, upstream));
 	asprintf(&message, "Merge branch '%s' of %s", git_reference_shorthand(upstream) + strlen(remote_name) + 1, git_remote_url(remote));
-	return merge(theirs, message, only_forward);
+	return merge(theirs, git_oid_tostr_s(git_annotated_commit_id(theirs)), message, only_forward ? MERGE_ONLY_FORWARD : MERGE_USUAL);
 }
 
 // ---- push
@@ -507,15 +594,34 @@ static int push_tags(git_remote *remote, git_strarray names, int force, const gi
 	return 0;
 }
 
+/** --force-with-lease: the remote must have what was last seen there. */
+static int is_careful;
+
 static int push_branch(git_remote *remote, char *given, int force, int track, git_push_options *options);
+
+static int push_one(git_remote *remote, char *given, int force, int track, git_push_options *options)
+{
+	git_reference *found;
+	char *name = given ? given + (*given == '+') : "", *full;
+	int is_full = !strncmp(name, "refs/tags/", 10);
+	name += is_full ? 10 : 0;
+	asprintf(&full, "refs/tags/%s", name);
+	int is_tag = *name && !strchr(name, ':') && !git_reference_lookup(&found, repository, full);
+	if (is_tag && !is_full && !git_branch_lookup(&found, repository, name, GIT_BRANCH_LOCAL))
+		fail(1, "error: src refspec %s matches more than one\nerror: failed to push some refs to '%s'", name, git_remote_url(remote));
+	if (is_full && !is_tag)
+		fail(1, "error: src refspec %s does not match any\nerror: failed to push some refs to '%s'", given, git_remote_url(remote));
+	return is_tag ? push_tags(remote, (git_strarray){ &name, 1 }, force || *given == '+', options) : push_branch(remote, given, force, track, options);
+}
 
 int run_push(arguments_t *arguments)
 {
+	is_careful = take_flag(arguments, "--force-with-lease");
 	int force = take_flag(arguments, "-f") | take_flag(arguments, "--force"), track = take_flag(arguments, "-u") | take_flag(arguments, "--set-upstream");
 	int is_delete = take_flag(arguments, "-d") | take_flag(arguments, "--delete"), has_tags = take_flag(arguments, "--tags");
 	end_options(arguments);
-	if (arguments->count > 2 || (is_delete && arguments->count != 2))
-		fail(129, "usage: git push [-u] [--force] [--delete] [--tags] [<remote> [<branch or tag>]]");
+	if (is_delete && arguments->count != 2)
+		fail(129, "usage: git push [-u] [--force | --force-with-lease] [--delete] [--tags] [<remote> [<branch or tag>...]]");
 	git_remote *remote = find_remote(arguments->count ? arguments->values[0] : usual_remote());
 	git_push_options options = GIT_PUSH_OPTIONS_INIT;
 	options.callbacks.push_transfer_progress = on_sent;
@@ -523,23 +629,16 @@ int run_push(arguments_t *arguments)
 	options.callbacks.sideband_progress = on_message;
 	snprintf(current_name, sizeof current_name, "%s", git_remote_name(remote));
 	rejected = 0;
-	char *given = arguments->count > 1 ? arguments->values[1] : NULL;
+	int code = 0;
+	for (int i = 1; i < arguments->count - 1 && !code; i++) // One after the other, and the last one below.
+		code = push_one(remote, arguments->values[i], force, track, &options);
+	if (code)
+		return code;
+	char *given = arguments->count > 1 ? arguments->values[arguments->count - 1] : NULL;
 	if (is_delete || (given && *given == ':' && given[1]))
 		return delete_at_remote(remote, given + (*given == ':'), &options);
-	int code = 0;
-	if (given || !has_tags) {
-		git_reference *found;
-		char *name = given ? given + (*given == '+') : "", *full;
-		int is_full = !strncmp(name, "refs/tags/", 10);
-		name += is_full ? 10 : 0;
-		asprintf(&full, "refs/tags/%s", name);
-		int is_tag = *name && !strchr(name, ':') && !git_reference_lookup(&found, repository, full);
-		if (is_tag && !is_full && !git_branch_lookup(&found, repository, name, GIT_BRANCH_LOCAL))
-			fail(1, "error: src refspec %s matches more than one\nerror: failed to push some refs to '%s'", name, git_remote_url(remote));
-		if (is_full && !is_tag)
-			fail(1, "error: src refspec %s does not match any\nerror: failed to push some refs to '%s'", given, git_remote_url(remote));
-		code = is_tag ? push_tags(remote, (git_strarray){ &name, 1 }, force || *given == '+', &options) : push_branch(remote, given, force, track, &options);
-	}
+	if (given || !has_tags)
+		code = push_one(remote, given, force, track, &options);
 	if (!code && has_tags) {
 		git_strarray names;
 		check(git_tag_list(&names, repository));
@@ -559,6 +658,10 @@ static int push_branch(git_remote *remote, char *given, int force, int track, gi
 	}
 	if (given && (target = strchr(given, ':')))
 		*target++ = 0;
+	if (given && !strncmp(given, "refs/heads/", 11))
+		given += 11;
+	if (target && !strncmp(target, "refs/heads/", 11))
+		target += 11;
 	if (!given || !strcmp(given, "HEAD")) {
 		int result = git_repository_head(&branch, repository);
 		if (result == GIT_EUNBORNBRANCH)
@@ -584,6 +687,15 @@ static int push_branch(git_remote *remote, char *given, int force, int track, gi
 	int is_known = !git_reference_lookup(&before, repository, at_remote);
 	if (is_known)
 		old = *git_reference_target(before);
+	if (is_careful && !force) {
+		char *full;
+		asprintf(&full, "refs/heads/%s", target);
+		check(git_remote_connect(remote, GIT_DIRECTION_PUSH, &options->callbacks, NULL, NULL));
+		const git_oid *there = find_at_remote(remote, full);
+		if (there && !(is_known && git_oid_equal(there, &old)))
+			fail(1, "To %s\n ! [rejected]        %s -> %s (stale info)\nerror: failed to push some refs to '%s'", git_remote_url(remote), name, target, git_remote_url(remote));
+		force = 1; // Over this connection, whose server compares it once more.
+	}
 	asprintf(&reference, "%s%s:refs/heads/%s", force ? "+" : "", git_reference_name(branch), target);
 	int result = git_remote_push(remote, &(git_strarray){ &reference, 1 }, options);
 	if (result == GIT_ENONFASTFORWARD)
@@ -642,4 +754,28 @@ int run_remote(arguments_t *arguments)
 		return check(git_remote_delete(repository, values[1]));
 	}
 	fail(129, "usage: git remote [-v]\n   or: git remote add <name> <address>\n   or: git remote remove <name>\n   or: git remote set-url <name> <address>");
+}
+
+int run_ls_remote(arguments_t *arguments)
+{
+	int tags = take_flag(arguments, "--tags") | take_flag(arguments, "-t"), branches = take_flag(arguments, "--heads") | take_flag(arguments, "--branches");
+	end_options(arguments);
+	if (arguments->count > 1)
+		fail(129, "usage: git ls-remote [--tags] [--heads] [<remote>]");
+	const char *name = arguments->count ? arguments->values[0] : usual_remote();
+	git_remote *remote;
+	if (strstr(name, "://"))
+		check(git_remote_create_anonymous(&remote, repository, name));
+	else
+		remote = find_remote(name);
+	const git_remote_head **heads;
+	size_t count;
+	check(git_remote_connect(remote, GIT_DIRECTION_FETCH, NULL, NULL, NULL));
+	check(git_remote_ls(&heads, &count, remote));
+	for (size_t i = 0; i < count; i++) {
+		int is_tag = !strncmp(heads[i]->name, "refs/tags/", 10), is_branch = !strncmp(heads[i]->name, "refs/heads/", 11);
+		if ((!tags && !branches) || (tags && is_tag) || (branches && is_branch))
+			say(out, "%s\t%s\n", git_oid_tostr_s(&heads[i]->oid), heads[i]->name);
+	}
+	return 0;
 }

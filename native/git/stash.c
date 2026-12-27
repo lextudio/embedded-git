@@ -170,7 +170,7 @@ static int apply(size_t index, int has_index)
 	check(git_repository_index(&files, repository));
 	if (!code && git_index_has_conflicts(files)) {
 		code = 1;
-		print_conflicts(files);
+		print_conflicts(files, "Updated upstream", "Stashed changes");
 		if (has_index)
 			say(err, "Index was not unstashed.\n");
 	}
@@ -187,7 +187,7 @@ static int drop(choice_t choice)
 	return 0;
 }
 
-static int run_apply(arguments_t *arguments, int is_pop)
+static int take_back(arguments_t *arguments, int is_pop)
 {
 	int has_index = take_flag(arguments, "--index");
 	end_options(arguments);
@@ -232,7 +232,7 @@ int run_stash(arguments_t *arguments)
 	if (!strcmp(action, "show"))
 		return run_show_entry(arguments);
 	if (!strcmp(action, "apply") || !strcmp(action, "pop"))
-		return run_apply(arguments, !strcmp(action, "pop"));
+		return take_back(arguments, !strcmp(action, "pop"));
 	if (!strcmp(action, "drop")) {
 		end_options(arguments);
 		return drop(choose(arguments));

@@ -25,6 +25,7 @@ public static unsafe partial class EmbeddedGit
 		public delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> Read;
 		public delegate* unmanaged[Cdecl]<nint, byte*, nuint, void> Reason;
 		public delegate* unmanaged[Cdecl]<nint, int> IsCancelled;
+		public delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> Input;
 	}
 
 	[LibraryImport(Library, EntryPoint = "embedded_git_run", StringMarshalling = StringMarshalling.Utf8)]
@@ -52,6 +53,7 @@ public static unsafe partial class EmbeddedGit
 					Read = &Read,
 					Reason = &Reason,
 					IsCancelled = &IsCancelled,
+					Input = &Input,
 				};
 				int code = RunNative(Path.GetFullPath(folder), host.HomeFolder, host.IsTerminal ? 1 : 0, values.Length, values, native);
 				run.Flush();
@@ -89,6 +91,9 @@ public static unsafe partial class EmbeddedGit
 		text.AsSpan(0, count).CopyTo(new(into, count));
 		into[count] = 0;
 	}
+
+	[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+	static int Input(nint state, byte* into, nuint length) => Of(state).ReadInput(new(into, (int)length));
 
 	[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
 	static int IsCancelled(nint state) => Of(state).IsCancelled ? 1 : 0;

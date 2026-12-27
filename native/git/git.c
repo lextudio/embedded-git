@@ -50,13 +50,14 @@ static void take(arguments_t *arguments, int place, int count)
 
 int take_flag(arguments_t *arguments, const char *name)
 {
+	int found = 0;
 	for (int i = 0; i < arguments->separator; i++) {
 		if (!strcmp(arguments->values[i], name)) {
-			take(arguments, i, 1);
-			return 1;
+			take(arguments, i--, 1);
+			found = 1;
 		}
 	}
-	return 0;
+	return found;
 }
 
 char *take_value(arguments_t *arguments, const char *name)
@@ -194,6 +195,22 @@ static git_index *open_index(void)
 	return index;
 }
 
+/** The path, or something below it, also in conflict. */
+static int is_in_index(git_index *index, const char *path)
+{
+	size_t at, length = strlen(path);
+	if (git_index_find_prefix(&at, index, path) < 0)
+		return 0;
+	for (; at < git_index_entrycount(index); at++) {
+		const char *found = git_index_get_byindex(index, at)->path;
+		if (strncmp(found, path, length))
+			return 0;
+		if (!found[length] || found[length] == '/')
+			return 1;
+	}
+	return 0;
+}
+
 static int count_match(const char *path, const char *pattern, void *count)
 {
 	++*(int *)count;
@@ -214,6 +231,7 @@ static int run_add(arguments_t *arguments)
 {
 	int all = take_flag(arguments, "-A") | take_flag(arguments, "--all"), update = take_flag(arguments, "-u") | take_flag(arguments, "--update");
 	int intent = take_flag(arguments, "-N") | take_flag(arguments, "--intent-to-add"), force = take_flag(arguments, "-f") | take_flag(arguments, "--force");
+	take_input_paths(arguments);
 	end_options(arguments);
 	if (!arguments->count && !all && !update) {
 		say(err, "Nothing specified, nothing added.\n");
@@ -223,6 +241,7 @@ static int run_add(arguments_t *arguments)
 	if (!arguments->count) {
 		check(update ? git_index_update_all(index, NULL, NULL, NULL) : git_index_add_all(index, NULL, 0, NULL, NULL));
 	}
+	git_strarray literal = { calloc(arguments->count + 1, sizeof(char *)), 0 };
 	for (int i = 0; i < arguments->count; i++) {
 		char *path = to_repository_path(arguments->values[i]);
 		const char *file = to_full_path(arguments->values[i]);
@@ -235,6 +254,12 @@ static int run_add(arguments_t *arguments)
 			add_intent(index, path);
 			continue;
 		}
+		if (is_literal && *path) {
+			if (!is_there && !is_in_index(index, path))
+				fail(128, "fatal: pathspec '%s' did not match any files", arguments->values[i]);
+			literal.strings[literal.count++] = path;
+			continue;
+		}
 		git_strarray paths = { &path, *path ? 1 : 0 };
 		int count = 0;
 		check(update ? git_index_update_all(index, &paths, count_match, &count)
@@ -242,6 +267,9 @@ static int run_add(arguments_t *arguments)
 		if (!count && !is_there && !git_index_get_bypath(index, path, 0))
 			fail(128, "fatal: pathspec '%s' did not match any files", arguments->values[i]);
 	}
+	if (literal.count) // All at once, as each look goes through all files.
+		check(update ? git_index_update_all(index, &literal, NULL, NULL)
+			: git_index_add_all(index, &literal, GIT_INDEX_ADD_DISABLE_PATHSPEC_MATCH | (force ? GIT_INDEX_ADD_FORCE : 0), NULL, NULL));
 	check(git_index_write(index));
 	return 0;
 }
@@ -249,12 +277,13 @@ static int run_add(arguments_t *arguments)
 static int run_rm(arguments_t *arguments)
 {
 	int cached = take_flag(arguments, "--cached"), recursive = take_flag(arguments, "-r"), force = take_flag(arguments, "-f") | take_flag(arguments, "--force");
+	take_input_paths(arguments);
 	end_options(arguments);
 	if (!arguments->count)
 		fail(128, "fatal: No pathspec was given. Which files should I remove?");
 	git_index *index = open_index();
-	char **removed = calloc(git_index_entrycount(index) + 1, sizeof *removed);
-	size_t count = 0;
+	char **removed = NULL;
+	size_t count = 0, space = 0;
 	for (int i = 0; i < arguments->count; i++) {
 		char *path = to_repository_path(arguments->values[i]);
 		size_t length = strlen(path), before = count;
@@ -265,12 +294,16 @@ static int run_rm(arguments_t *arguments)
 				continue;
 			if (is_below && !recursive)
 				fail(128, "fatal: not removing '%s' recursively without -r", arguments->values[i]);
+			if (count > before && !strcmp(removed[count - 1], entry->path))
+				continue; // Another side of a conflict.
 			unsigned status = 0;
 			git_status_file(&status, repository, entry->path);
 			if (!force && !cached && status & (GIT_STATUS_WT_MODIFIED | GIT_STATUS_WT_TYPECHANGE))
 				fail(1, "error: the following file has local modifications:\n    %s\n(use --cached to keep the file, or -f to force removal)", entry->path);
 			if (!force && !cached && status & (GIT_STATUS_INDEX_NEW | GIT_STATUS_INDEX_MODIFIED))
 				fail(1, "error: the following file has changes staged in the index:\n    %s\n(use --cached to keep the file, or -f to force removal)", entry->path);
+			if (count == space)
+				removed = realloc(removed, (space = space * 2 + 100) * sizeof *removed);
 			removed[count++] = strdup(entry->path);
 		}
 		if (count == before)
@@ -285,15 +318,25 @@ static int run_rm(arguments_t *arguments)
 		char file[4200];
 		snprintf(file, sizeof file, "%s%s", git_repository_workdir(repository), removed[i]);
 		delete_file(file);
+		delete_empty_folders(removed[i]);
 	}
 	check(git_index_write(index));
 	return 0;
+}
+
+void end_operation(void)
+{
+	char *file;
+	check(git_repository_state_cleanup(repository));
+	asprintf(&file, "%sSQUASH_MSG", git_repository_path(repository));
+	delete_file(file);
 }
 
 static int run_reset(arguments_t *arguments)
 {
 	int soft = take_flag(arguments, "--soft"), hard = take_flag(arguments, "--hard");
 	take_flag(arguments, "--mixed");
+	take_input_paths(arguments);
 	int separator = end_options(arguments), first = 0;
 	const char *revision = "HEAD";
 	if (separator != 0 && arguments->count) {
@@ -308,12 +351,7 @@ static int run_reset(arguments_t *arguments)
 		if (soft || hard)
 			fail(128, "fatal: Cannot do %s reset with paths.", soft ? "soft" : "hard");
 		git_strarray paths = to_paths(arguments, first);
-		git_object *target = !first && !head ? NULL : find_object(revision, GIT_OBJECT_COMMIT);
-		if (!paths.count) {
-			paths.strings[0] = "*";
-			paths.count = 1;
-		}
-		check(git_reset_default(repository, target, &paths));
+		reset_paths(!first && !head ? NULL : (git_commit *)find_object(revision, GIT_OBJECT_COMMIT), paths);
 		return 0;
 	}
 	if (!head) { // Before the first commit there is only the index.
@@ -328,8 +366,8 @@ static int run_reset(arguments_t *arguments)
 	init_checkout(&options, GIT_CHECKOUT_FORCE);
 	git_commit *target = (git_commit *)find_object(revision, GIT_OBJECT_COMMIT);
 	check(git_reset(repository, (git_object *)target, soft ? GIT_RESET_SOFT : hard ? GIT_RESET_HARD : GIT_RESET_MIXED, &options));
-	if (hard)
-		check(git_repository_state_cleanup(repository));
+	if (!soft)
+		end_operation();
 	if (hard && !is_quiet)
 		say(out, "HEAD is now at %s %s\n", short_id(git_commit_id(target)), git_commit_summary(target));
 	return 0;
@@ -339,8 +377,7 @@ static int run_reset(arguments_t *arguments)
 static void check_out_paths(const char *revision, git_strarray paths, int to_index, int to_files)
 {
 	if (to_index && !to_files) {
-		git_object *target = revision || find_head() ? find_object(revision ? revision : "HEAD", GIT_OBJECT_COMMIT) : NULL;
-		check(git_reset_default(repository, target, &paths));
+		reset_paths(revision || find_head() ? (git_commit *)find_object(revision ? revision : "HEAD", GIT_OBJECT_COMMIT) : NULL, paths);
 		return;
 	}
 	git_index *index = open_index();
@@ -357,7 +394,7 @@ static void check_out_paths(const char *revision, git_strarray paths, int to_ind
 			fail(1, "error: pathspec '%s' did not match any file(s) known to git", paths.strings[i]);
 	}
 	git_checkout_options options;
-	init_checkout(&options, GIT_CHECKOUT_FORCE | (revision && !to_index ? GIT_CHECKOUT_DONT_UPDATE_INDEX : 0));
+	init_checkout(&options, GIT_CHECKOUT_FORCE | (revision && !to_index ? GIT_CHECKOUT_DONT_UPDATE_INDEX : 0) | (is_literal ? GIT_CHECKOUT_DISABLE_PATHSPEC_MATCH : 0));
 	options.paths = paths;
 	check(revision ? git_checkout_tree(repository, find_object(revision, GIT_OBJECT_COMMIT), &options) : git_checkout_index(repository, NULL, &options));
 }
@@ -399,12 +436,19 @@ static int run_commit(arguments_t *arguments)
 {
 	int all = take_flag(arguments, "-a") | take_flag(arguments, "--all"), amend = take_flag(arguments, "--amend"), empty = take_flag(arguments, "--allow-empty");
 	take_flag(arguments, "--no-edit");
-	char *message = NULL, *part;
+	char *message = NULL, *part, *file = take_value(arguments, "-F");
+	if (!file)
+		file = take_value(arguments, "--file");
 	while ((part = take_value(arguments, "-m")) || (part = take_value(arguments, "--message"))) {
 		char *longer;
 		asprintf(&longer, "%s%s%s", message ? message : "", message ? "\n\n" : "", part);
 		message = longer;
 	}
+	if (file && message)
+		fail(128, "fatal: options '-m' and '-F' cannot be used together");
+	size_t length;
+	if (file)
+		message = strcmp(file, "-") ? read_file(to_full_path(file), &length) : read_input(&length);
 	end_options(arguments);
 	if (arguments->count)
 		fail(129, "error: this git commits what is staged, not single paths: use git add first");
@@ -420,6 +464,8 @@ static int run_commit(arguments_t *arguments)
 	git_buf prepared = GIT_BUF_INIT;
 	if (amend && !parents[0])
 		fail(128, "fatal: You have nothing to amend.");
+	if (amend && git_repository_state(repository) == GIT_REPOSITORY_STATE_MERGE)
+		fail(128, "fatal: You are in the middle of a merge -- cannot amend.");
 	if (!amend)
 		git_repository_mergehead_foreach(repository, add_parent, parents);
 	int count = 0;
@@ -429,6 +475,11 @@ static int run_commit(arguments_t *arguments)
 		message = strdup(git_commit_message(parents[0]));
 	if (!message && count > 1 && !git_repository_message(&prepared, repository))
 		message = prepared.ptr;
+	if (!message) {
+		asprintf(&file, "%sSQUASH_MSG", git_repository_path(repository));
+		if (exists(file))
+			message = read_file(file, &length);
+	}
 	if (!message)
 		fail(1, "error: there is no editor for the message: use git commit -m \"...\"");
 	git_buf clean = GIT_BUF_INIT;
@@ -463,7 +514,7 @@ static int run_commit(arguments_t *arguments)
 			check(git_commit_tree(&before, first));
 	} else
 		check(git_commit_create(&id, repository, "HEAD", signature, signature, NULL, clean.ptr, tree, count, (const git_commit **)parents));
-	check(git_repository_state_cleanup(repository));
+	end_operation();
 	if (is_quiet)
 		return 0;
 	git_reference *head;
@@ -491,6 +542,7 @@ static int run_branch(arguments_t *arguments)
 	int force_delete = take_flag(arguments, "-D"), is_delete = take_flag(arguments, "-d") | take_flag(arguments, "--delete") | force_delete;
 	int is_move = take_flag(arguments, "-m") | take_flag(arguments, "--move");
 	take_flag(arguments, "--list");
+	take_flag(arguments, "--no-track"); // Only checkout and switch let a new branch follow another one.
 	end_options(arguments);
 	git_reference *branch, *head = NULL;
 	git_repository_head(&head, repository);
@@ -579,6 +631,8 @@ static int switch_to(const char *name, const char *start, int is_new, int may_de
 		if (start)
 			check_out_commit(commit);
 		check(git_branch_create(&branch, repository, name, commit, 0));
+		if (start && !strncmp(start, "refs/remotes/", 13))
+			start += 13;
 		if (start && !git_branch_lookup(&remote, repository, start, GIT_BRANCH_REMOTE))
 			check(git_branch_set_upstream(branch, start));
 	} else if (!git_branch_lookup(&branch, repository, name, GIT_BRANCH_LOCAL)) {
@@ -631,9 +685,19 @@ static int run_switch(arguments_t *arguments)
 static int run_checkout(arguments_t *arguments)
 {
 	char *name = take_value(arguments, "-b");
+	int ours = take_flag(arguments, "--ours"), theirs = take_flag(arguments, "--theirs");
+	take_flag(arguments, "--track"); // As always with the branch of a remote.
+	take_flag(arguments, "--detach");
+	take_input_paths(arguments);
 	int separator = end_options(arguments);
 	if (name)
 		return switch_to(name, arguments->count ? arguments->values[0] : NULL, 1, 0);
+	if (ours || theirs) {
+		if ((ours && theirs) || separator > 0 || !arguments->count)
+			fail(128, "fatal: --ours and --theirs need paths, and no commit");
+		take_side(to_paths(arguments, 0), ours);
+		return 0;
+	}
 	if (!arguments->count)
 		return 0;
 	git_object *object;
@@ -658,14 +722,34 @@ static int print_setting(const git_config_entry *entry, void *_)
 	return 0;
 }
 
+static int found_count;
+
+static int print_found(const git_config_entry *entry, void *is_z)
+{
+	found_count++;
+	put_text(out, entry->name);
+	if (entry->value)
+		say(out, "%s%s", is_z ? "\n" : " ", entry->value);
+	put_char(out, is_z ? 0 : '\n');
+	return 0;
+}
+
 static int run_config(arguments_t *arguments)
 {
+	char *file_name = take_value(arguments, "-f"), *pattern = take_value(arguments, "--get-regexp"), end = take_flag(arguments, "-z") | take_flag(arguments, "--null") ? 0 : '\n';
+	if (!file_name)
+		file_name = take_value(arguments, "--file");
 	int global = take_flag(arguments, "--global"), local = take_flag(arguments, "--local"), unset = take_flag(arguments, "--unset");
 	int list = take_flag(arguments, "-l") | take_flag(arguments, "--list");
 	take_flag(arguments, "--get");
 	end_options(arguments);
 	git_config *config;
-	if (global) {
+	if (file_name) {
+		const char *full = to_full_path(file_name);
+		if (!is_file(full) && arguments->count < 2)
+			return 1;
+		check(git_config_open_ondisk(&config, full));
+	} else if (global) {
 		git_buf found = GIT_BUF_INIT;
 		char file[4200];
 		if (home)
@@ -687,8 +771,13 @@ static int run_config(arguments_t *arguments)
 			fail(128, "fatal: not in a git directory");
 		check(git_config_open_default(&config));
 	}
+	if (pattern) {
+		found_count = 0;
+		check(git_config_foreach_match(config, pattern, print_found, end ? NULL : (void *)config));
+		return !found_count;
+	}
 	if (list)
-		return check(git_config_foreach(config, print_setting, NULL));
+		return check(git_config_foreach(config, end ? print_setting : print_found, end ? NULL : (void *)config));
 	if (unset && arguments->count == 1)
 		return git_config_delete_entry(config, arguments->values[0]) < 0 ? 5 : 0;
 	if (arguments->count == 2)
@@ -698,7 +787,7 @@ static int run_config(arguments_t *arguments)
 	git_buf value = GIT_BUF_INIT;
 	if (git_config_get_string_buf(&value, config, arguments->values[0]) < 0)
 		return 1;
-	say(out, "%s\n", value.ptr);
+	say(out, "%s%c", value.ptr, end);
 	return 0;
 }
 
@@ -756,11 +845,16 @@ static const struct {
 	{ "blame", run_blame, 1, "who wrote each line of a file" },
 	{ "stash", run_stash, 1, "put changes aside: push, list, show, pop, apply, drop, clear" },
 	{ "tag", run_tag, 1, "list, create and delete (-d) tags; -m \"message\"" },
+	{ "clean", run_clean, 1, "delete files that git does not know: -f; -d for folders too" },
+	{ "apply", run_apply, 1, "make the changes of a patch; --cached for the index only" },
 	{ "remote", run_remote, 1, "the remotes; -v, add, remove, set-url" },
 	{ "submodule", run_submodule, 1, "status, update" },
 	{ "config", run_config, 0, "read and write settings; --global, --list" },
 	{ "init", run_init, 0, "a new repository in a folder" },
 	{ "ls-files", run_ls_files, 1, "the files of the index" },
+	{ "ls-remote", run_ls_remote, 1, "the branches and tags of a remote; --tags, --heads" },
+	{ "for-each-ref", run_for_each_ref, 1, "the branches and tags here; --format, --merged, --points-at" },
+	{ "diff-tree", run_diff_tree, 1, "what differs between two commits; --raw, --numstat, -p" },
 	{ "ls-tree", run_ls_tree, 1, "the files of a commit" },
 	{ "cat-file", run_cat_file, 1, "an object" },
 	{ "rev-parse", run_rev_parse, 1, "the id of a revision" },
@@ -777,7 +871,7 @@ static int run_help(arguments_t *arguments)
 		if (commands[i].help)
 			say(out, "   %-10s %s\n", commands[i].name, commands[i].help);
 	}
-	say(out, "\nIt has no rebase, hooks, Git LFS and SSH.\n");
+	say(out, "\nIt has no rebase, cherry-pick, revert, hooks, Git LFS and SSH.\n");
 	return 0;
 }
 
@@ -815,7 +909,7 @@ static arguments_t split_options(int count, char **values)
 		char *value = values[i];
 		if (arguments.separator < 0 && !strcmp(value, "--"))
 			arguments.separator = arguments.count;
-		if (arguments.separator >= 0 || is_value || value[0] != '-' || !value[1] || value[1] == '-' || (value[1] >= '0' && value[1] <= '9') || !strncmp(value, "-u", 2)) {
+		if (arguments.separator >= 0 || is_value || value[0] != '-' || !value[1] || value[1] == '-' || (value[1] >= '0' && value[1] <= '9') || !strncmp(value, "-u", 2) || !strncmp(value, "-U", 2)) {
 			arguments.values[arguments.count++] = value;
 			is_value = 0;
 			continue;
@@ -838,16 +932,22 @@ static arguments_t split_options(int count, char **values)
 static int run(int argc, char **argv)
 {
 	// Settings for one command. The IDE turns off with them what would start other programs, and nothing does here.
-	while (argc > 1 && !strcmp(argv[0], "-c")) {
-		argc -= 2;
-		argv += 2;
-	}
-	if (argc > 1 && !strcmp(argv[0], "-C")) {
-		folder = to_full_path(argv[1]);
-		if (!exists(folder))
-			fail(128, "fatal: cannot change to '%s': No such file or directory", argv[1]);
-		argc -= 2;
-		argv += 2;
+	is_literal = 0;
+	while (argc > 0) {
+		int count = 1;
+		if (argc > 1 && !strcmp(argv[0], "-c"))
+			count = 2;
+		else if (argc > 1 && !strcmp(argv[0], "-C")) {
+			folder = to_real_path(to_full_path(argv[1]));
+			if (!exists(folder))
+				fail(128, "fatal: cannot change to '%s': No such file or directory", argv[1]);
+			count = 2;
+		} else if (!strcmp(argv[0], "--literal-pathspecs"))
+			is_literal = 1;
+		else if (strcmp(argv[0], "--no-pager") && strcmp(argv[0], "--no-optional-locks"))
+			break;
+		argc -= count;
+		argv += count;
 	}
 	if (argc == 0)
 		return run_help(NULL);
@@ -863,6 +963,11 @@ static int run(int argc, char **argv)
 		}
 		is_quiet = take_flag(&arguments, "-q") | take_flag(&arguments, "--quiet");
 		return commands[i].run(&arguments);
+	}
+	static const char *missing[] = { "rebase", "cherry-pick", "revert", "bisect", "worktree", "am" };
+	for (size_t i = 0; i < sizeof missing / sizeof *missing; i++) {
+		if (!strcmp(missing[i], argv[0]))
+			fail(1, "error: the built-in git cannot do this: it has no %s.", argv[0]);
 	}
 	fail(1, "git: '%s' is not a command of this git. See 'git help'.", argv[0]);
 }
@@ -890,12 +995,14 @@ int run_command(const char *in, const char *home_folder, int has_colors, int cou
 #endif
 		check(register_network());
 		check(git_libgit2_opts(GIT_OPT_SET_SEARCH_PATH, GIT_CONFIG_LEVEL_GLOBAL, home));
+		folder = to_real_path(folder);
 		code = run(count, arguments);
 	}
 	flush(out);
 	git_repository_free(repository);
 	repository = NULL;
 	unregister_network();
+	close_packs();
 	git_libgit2_shutdown();
 	free_all();
 	return code;

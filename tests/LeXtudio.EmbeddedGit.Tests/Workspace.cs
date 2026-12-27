@@ -33,10 +33,10 @@ sealed class Workspace : IDisposable
 	public string Read(string file) => File.ReadAllText(Path.Combine(Root, file));
 
 	/// <summary>The git of the machine.</summary>
-	public (int Code, string Text) RunInstalled(string folder, params string[] arguments)
+	public (int Code, string Text) RunInstalled(string folder, string[] arguments, string? input = null, string? date = null)
 	{
 		var start = new ProcessStartInfo("git") {
-			WorkingDirectory = Path.Combine(Root, folder), RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8,
+			WorkingDirectory = Path.Combine(Root, folder), RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, RedirectStandardInput = true,
 		};
 		foreach (string argument in arguments)
 			start.ArgumentList.Add(argument);
@@ -44,19 +44,24 @@ sealed class Workspace : IDisposable
 		start.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
 		start.Environment["GIT_TERMINAL_PROMPT"] = "0";
 		start.Environment["LC_ALL"] = "C";
+		if (date != null)
+			start.Environment["GIT_AUTHOR_DATE"] = start.Environment["GIT_COMMITTER_DATE"] = date;
 		using Process process = Process.Start(start)!;
+		process.StandardInput.Write(input);
+		process.StandardInput.Close();
 		Task<string> errors = process.StandardError.ReadToEndAsync();
 		string output = process.StandardOutput.ReadToEnd();
 		process.WaitForExit();
 		return (process.ExitCode, output + errors.Result);
 	}
 
-	public (int Code, string Text) Run(string folder, string[] arguments, GitHost? like = null, CancellationToken cancellationToken = default)
+	public (int Code, string Text) Run(string folder, string[] arguments, GitHost? like = null, string? input = null, CancellationToken cancellationToken = default)
 	{
 		var text = new StringBuilder();
 		var errors = new StringBuilder();
 		var host = new GitHost {
 			HomeFolder = Home, IsTerminal = like?.IsTerminal ?? false, Progress = like?.Progress, GetCredential = like?.GetCredential,
+			Input = input == null ? null : new MemoryStream(Encoding.UTF8.GetBytes(input)),
 			Write = (part, isError) => (isError ? errors : text).Append(part),
 		};
 		int code = EmbeddedGit.Run(Path.Combine(Root, folder), arguments, host, cancellationToken);

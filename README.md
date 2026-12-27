@@ -3,9 +3,11 @@
 A `git` that runs in the process of its caller and needs no installation. [OpenDevelop](https://github.com/lextudio/OpenDevelop) uses it where no
 program can be started, or where none is installed: in the browser, on iOS and Android, and on Windows, Linux and macOS.
 
-It is [libgit2](https://github.com/libgit2/libgit2) 1.9.8, unchanged, and a program of about 3,200 lines of C whose commands have the options and the output
+It is [libgit2](https://github.com/libgit2/libgit2) 1.9.8, unchanged, and a program of about 4,900 lines of C whose commands have the options and the output
 of the real git: clone, status, diff, add, commit, pull, push, fetch, merge, branch, switch, checkout, restore, reset, rm, log, show, blame, remote,
-submodule, stash, tag, config, init, ls-files, ls-tree, cat-file and rev-parse. It has no rebase, hooks, signatures, credential helpers, Git LFS and SSH.
+submodule, stash, tag, config, init, ls-files, ls-tree, cat-file, rev-parse, for-each-ref, diff-tree, ls-remote,
+apply and clean, also in the forms for programs that an IDE's views use (`status --porcelain=v2 -z`, `log --format`, `--pathspec-from-file=-`).
+It has no rebase, cherry-pick, revert, hooks, signatures, credential helpers, Git LFS and SSH.
 Every address is taken as one of HTTPS that ends with `.git`, also one for SSH; only this machine may use plain HTTP.
 
 ## The package
@@ -16,6 +18,7 @@ Every address is taken as one of HTTPS that ends with `.git`, also one for SSH; 
 int code = EmbeddedGit.Run("/path/of/a/folder", ["clone", "https://github.com/lextudio/DotUninstall"], new GitHost {
     Write = (text, isError) => Console.Write(text),
     Progress = progress => Console.WriteLine($"{progress.Name}: {progress.Phase} {progress.Done}/{progress.Total}"),
+    Input = new MemoryStream(patch), // For a command that reads it, such as apply.
     GetCredential = address => new NetworkCredential("x-access-token", token),
 }, cancellationToken);
 ```

@@ -102,6 +102,15 @@ sealed class Run(GitHost host, CancellationToken cancellationToken) : IDisposabl
 		}
 	}
 
+	public unsafe int ReadInput(Span<byte> into)
+	{
+		fixed (byte* start = into) {
+			nint address = (nint)start;
+			int length = into.Length;
+			return Try(() => host.Input?.Read(new Span<byte>((void*)address, length)) ?? 0, -1);
+		}
+	}
+
 	void Close()
 	{
 		content?.Dispose();

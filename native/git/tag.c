@@ -60,12 +60,19 @@ int run_tag(arguments_t *arguments)
 	}
 	int is_annotated = take_flag(arguments, "-a") | take_flag(arguments, "--annotate"), force = take_flag(arguments, "-f") | take_flag(arguments, "--force");
 	int is_delete = take_flag(arguments, "-d") | take_flag(arguments, "--delete"), is_list = take_flag(arguments, "-l") | take_flag(arguments, "--list");
-	char *message = NULL, *part;
+	char *message = NULL, *part, *file = take_value(arguments, "-F");
+	if (!file)
+		file = take_value(arguments, "--file");
 	while ((part = take_value(arguments, "-m")) || (part = take_value(arguments, "--message"))) {
 		char *longer;
 		asprintf(&longer, "%s%s%s", message ? message : "", message ? "\n\n" : "", part);
 		message = longer;
 	}
+	if (file && message)
+		fail(128, "fatal: options '-m' and '-F' cannot be used together");
+	size_t length;
+	if (file)
+		message = strcmp(file, "-") ? read_file(to_full_path(file), &length) : read_input(&length);
 	end_options(arguments);
 	if (is_delete)
 		return delete_tags(arguments);
