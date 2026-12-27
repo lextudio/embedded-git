@@ -1,0 +1,7 @@
+<Project>
+  <!-- On iOS git becomes part of the application. Nothing in the application calls it, so the linker is told what to keep. -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'ios-arm64'">
+    <NativeReference Include="$(MSBuildThisFileDirectory)ios-arm64/libembedded-git.a" Kind="Static" />
+    <ReferenceNativeSymbol Include="embedded_git_run" SymbolType="Function" />
+  </ItemGroup>
+</Project>

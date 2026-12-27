@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+    <Version>0.1.0</Version>
+    <Authors>LeXtudio Inc.</Authors>
+    <Description>A git that runs in the process of its caller and needs no installation, on libgit2: for iOS, Android and the browser, and for Windows, Linux and macOS.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/lextudio/embedded-git</RepositoryUrl>
+    <PackageTags>git;libgit2;wasm;ios;android</PackageTags>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Root>$(MSBuildThisFileDirectory)../../</Root>
+    <Native>$(Root)artifacts/native/</Native>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(Root)README.md;$(Root)LICENSE" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="$(Root)native/libgit2/COPYING" Pack="true" PackagePath="THIRD-PARTY-NOTICES/libgit2/" Visible="false" />
+    <None Include="$(Native)**/*" Exclude="$(Native)ios-arm64/**;$(Native)browser-wasm/**" Pack="true" PackagePath="runtimes/%(RecursiveDir)native/%(Filename)%(Extension)" Visible="false" />
+    <!-- Not under runtimes/: the build of an application links the one, and a page loads the other in a worker. -->
+    <None Include="$(Native)ios-arm64/*" Pack="true" PackagePath="buildTransitive/ios-arm64/" Visible="false" />
+    <None Include="buildTransitive/*" Pack="true" PackagePath="buildTransitive/" />
+    <None Include="$(Native)browser-wasm/*" Pack="true" PackagePath="browser/" Visible="false" />
+  </ItemGroup>
+</Project>

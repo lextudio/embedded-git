@@ -1,0 +1,121 @@
+name: Build
+
+# Linux compiles for everything but Apple's systems. A tag also publishes the package.
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { name: 'browser, android, win, linux-x64', id: x64, runner: ubuntu-latest, platforms: 'browser-wasm android-arm64 android-x64 win-x64 win-arm64 linux-x64' }
+          - { name: linux-arm64, id: arm64, runner: ubuntu-24.04-arm, platforms: 'linux-arm64' }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - if: matrix.id == 'x64'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - if: matrix.id == 'x64'
+        run: |
+          dotnet workload install wasm-tools
+          file=llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+          curl -fsSLo mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$file.tar.xz"
+          echo "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  mingw.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/mingw" && tar xf mingw.tar.xz -C "$RUNNER_TEMP/mingw" --strip-components 1
+          echo "LLVM_MINGW=$RUNNER_TEMP/mingw" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" >> "$GITHUB_ENV"
+      - run: for platform in ${{ matrix.platforms }}; do pwsh ./build.ps1 $platform; done
+      - if: matrix.id == 'x64'
+        run: node tests/browser.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.id }}
+          path: artifacts/native
+          if-no-files-found: error
+          retention-days: 7
+
+  # These runners are scarce: only for a package. Its tests run by hand on a Mac.
+  apple:
+    name: osx-arm64, ios-arm64
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - run: for platform in osx-arm64 ios-arm64; do pwsh ./build.ps1 $platform; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-apple
+          path: artifacts/native
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Test ${{ matrix.rid }}
+    needs: native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64, runner: ubuntu-latest }
+          - { rid: linux-arm64, runner: ubuntu-24.04-arm }
+          - { rid: win-x64, runner: windows-latest }
+          - { rid: win-arm64, runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: artifacts/native
+      - run: dotnet test --project tests/LeXtudio.EmbeddedGit.Tests
+
+  pack:
+    name: Package
+    needs: [apple, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true # the license
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: artifacts/native
+      - shell: pwsh
+        run: ./pack.ps1 -Tag '${{ github.ref_type == 'tag' && github.ref_name || '' }}'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: artifacts/packages
+      - if: github.ref_type == 'tag'
+        run: dotnet nuget push 'artifacts/packages/*.nupkg' --source https://nuget.pkg.github.com/lextudio/index.json --api-key '${{ secrets.GITHUB_TOKEN }}' --skip-duplicate
