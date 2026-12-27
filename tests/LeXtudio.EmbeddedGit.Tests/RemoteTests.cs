@@ -63,6 +63,33 @@ public sealed class RemoteTests : IDisposable
 		Assert.Equal("5", workspace.DoInstalled("server/r.git", "rev-list", "--count", "main").Trim());
 	}
 
+	/// <summary>It says so before it changes or fetches anything.</summary>
+	[Theory]
+	[InlineData("--rebase")]
+	[InlineData("--rebase=merges")]
+	[InlineData("-r")]
+	public void PullsWithoutRebase(string option)
+	{
+		workspace.Do("", "clone", Repository, "mine");
+		workspace.Write("seed/theirs.txt", "theirs\n");
+		workspace.DoInstalled("seed", "add", ".");
+		workspace.DoInstalled("seed", "commit", "-qm", "Theirs");
+		workspace.DoInstalled("seed", "push", "-q", "../server/r.git", "main");
+		workspace.Write("mine/own.txt", "own\n");
+		workspace.Do("mine", "add", "own.txt");
+		workspace.Do("mine", "commit", "-m", "Own");
+		workspace.Write("mine/own.txt", "changed\n");
+		workspace.Write("mine/new.txt", "new\n");
+		string before = State();
+		var (code, text) = workspace.Run("mine", ["pull", "--no-edit", option]);
+		Assert.Equal(1, code);
+		Assert.Equal("error: the built-in git cannot do this: it has no rebase.\n", text);
+		Assert.Equal(before, State());
+		Assert.Equal("changed\n", workspace.Read("mine/own.txt"));
+
+		string State() => workspace.DoInstalled("mine", "for-each-ref") + workspace.DoInstalled("mine", "status", "--porcelain=v2", "--branch") + workspace.DoInstalled("mine", "diff");
+	}
+
 	[Fact]
 	public void GetsSubmodules()
 	{

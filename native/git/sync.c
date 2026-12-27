@@ -473,8 +473,12 @@ int run_pull(arguments_t *arguments)
 	take_flag(arguments, "--no-rebase");
 	take_flag(arguments, "--no-edit");
 	take_flag(arguments, "--ff");
-	if (take_flag(arguments, "--rebase"))
-		fail(1, "error: there is no rebase here: git pull merges");
+	for (int i = 0; i < arguments->separator; i++) {
+		const char *option = arguments->values[i];
+		if (!strcmp(option, "-r") || !strcmp(option, "--rebase") || (!strncmp(option, "--rebase=", 9) && strcmp(option + 9, "false")))
+			fail(1, "error: the built-in git cannot do this: it has no rebase.");
+	}
+	take_flag(arguments, "--rebase=false");
 	end_options(arguments);
 	git_reference *head, *upstream;
 	git_annotated_commit *theirs;
