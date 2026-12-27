@@ -100,7 +100,8 @@ switch ($system) {
     }
 }
 $options += '-D_GNU_SOURCE', '-Wno-incompatible-pointer-types', '-DPCRE2_STATIC', '-DPCRE2_EXPORT=', '-DPCRE2_EXP_DECL=extern', '-DPCRE2_EXP_DEFN='
-$includes = @("-I$own", "-I$source/include", "-I$source/src/util", "-I$source/src/libgit2") + @('pcre2', 'zlib', 'xdiff', 'llhttp').ForEach({ "-I$source/deps/$_" })
+# libgit2 has a process.h of its own, which the system's headers must not get for <process.h>.
+$includes = @("-I$own", "-I$source/include", '-iquote', "$source/src/util", '-iquote', "$source/src/libgit2") + @('pcre2', 'zlib', 'xdiff', 'llhttp').ForEach({ "-I$source/deps/$_" })
 $systemFiles = $system -ceq 'win' ? 'win32' : 'unix'
 # The switches are those of libgit2's CMake files.
 $groups = @(
@@ -126,12 +127,15 @@ $work = foreach ($group in $groups) {
     }
 }
 "> $($work.Count) files for $Platform"
-$failed = $work | ForEach-Object -ThrottleLimit ([Math]::Max(2, [Environment]::ProcessorCount / 2)) -Parallel {
+$failed = @($work | ForEach-Object -ThrottleLimit ([Math]::Max(2, [Environment]::ProcessorCount / 2)) -Parallel {
     $options, $includes = $using:options, $using:includes
     $says = & $using:compiler -c $_.File -o $_.Object @options @($_.Options) @includes 2>&1
     if ($LASTEXITCODE -ne 0) { "$($_.File)`n$($says -join "`n")" }
+})
+if ($failed) {
+    $failed | Out-Host
+    throw "$($failed.Count) files did not compile"
 }
-if ($failed) { throw "Not compiled:`n$($failed -join "`n")" }
 
 $list = "$objects/objects.txt"
 [IO.File]::WriteAllLines($list, [string[]]$work.ForEach({ '"' + $_.Object.Replace('\', '/') + '"' }))
